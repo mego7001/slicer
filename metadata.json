@@ -1,0 +1,6 @@
+{
+  "name": "مقطع — Maqta' 3D Slicer",
+  "description": "استوديو تقطيع المجسمات ثلاثية الأبعاد إلى شرائح فوم وخشب مع تحكم كامل في تخانة كل شريحة وحساب أقل عرض وطول وتصدير DXF وSVG وG-Code لماكينات CNC والليزر.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
