@@ -23,6 +23,10 @@ import { clipAllSlabsFromPackedMesh } from '../utils/slabClipper3D';
 import { simplifyPackedMesh } from '../utils/meshSimplify';
 import { computeSmoothVertexNormals, getCreaseAngleForSmoothing } from '../utils/meshSmooth';
 import {
+  normalizeRotationDeg,
+  rotateDirectionAroundAxis,
+} from '../utils/meshQuality';
+import {
   contourPointToWorld3D,
   formatCutLineLabel,
   getSliceColorHex,
@@ -34,7 +38,12 @@ interface Viewport3DProps {
   sourceGroup: THREE.Group | null;
   packedMesh?: PackedMesh;
   previewPackedMesh?: PackedMesh;
+  unrotatedPreviewMesh?: PackedMesh;
   targetSize: Vec3;
+  unrotatedSize?: Vec3;
+  spinAxis?: SliceAxis;
+  axisRotationDeg?: number;
+  pivotShift?: Vec3;
   slices: ComputedSlice[];
   axis: SliceAxis;
   sliceVector?: SliceVectorSettings;
@@ -51,6 +60,8 @@ interface Viewport3DProps {
   onExplodedChange: (val: number) => void;
   lang: Language;
   activeModelId: BuiltinModelId | 'custom';
+  modelSessionKey?: string;
+  framingSize?: Vec3;
   smoothLevel?: SmoothingLevel;
   uploadError?: string | null;
   onRegisterCaptureFn?: (fn: (() => string | null) | null) => void;
@@ -142,11 +153,176 @@ function createCutLabelSprite(
   return sprite;
 }
 
+function createPivotGroupPair(
+  stationarySize: Vec3,
+  slicingSize: Vec3,
+  spinAxis: SliceAxis,
+  angleDeg: number,
+  pivotShift?: Vec3
+): { outer: THREE.Group; inner: THREE.Group; resolvedShift: Vec3 } {
+  const outer = new THREE.Group();
+  outer.position.set(0, stationarySize.y * 0.5, 0);
+  const rotRad = (normalizeRotationDeg(angleDeg) * Math.PI) / 180;
+  if (spinAxis === 'X') outer.rotation.x = rotRad;
+  else if (spinAxis === 'Y') outer.rotation.y = rotRad;
+  else outer.rotation.z = rotRad;
+
+  const resolvedShift = pivotShift ?? { x: 0, y: -slicingSize.y * 0.5, z: 0 };
+  const inner = new THREE.Group();
+  inner.position.set(resolvedShift.x, resolvedShift.y, resolvedShift.z);
+  outer.add(inner);
+  return { outer, inner, resolvedShift };
+}
+
+function createAxisBadgeSprite(
+  axisName: SliceAxis,
+  hex: string,
+  isPrimarySliceAxis: boolean,
+  badgeWorldHeight: number
+): THREE.Sprite {
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.beginPath();
+    ctx.arc(32, 32, isPrimarySliceAxis ? 28 : 24, 0, Math.PI * 2);
+    ctx.fillStyle = isPrimarySliceAxis ? hex : 'rgba(255, 255, 255, 0.96)';
+    ctx.fill();
+    ctx.lineWidth = isPrimarySliceAxis ? 4 : 3;
+    ctx.strokeStyle = isPrimarySliceAxis ? '#FFFFFF' : hex;
+    ctx.stroke();
+
+    ctx.font = '800 32px "Inter", system-ui, sans-serif';
+    ctx.fillStyle = isPrimarySliceAxis ? '#FFFFFF' : hex;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(axisName, 32, 33);
+  }
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.minFilter = THREE.LinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  const mat = new THREE.SpriteMaterial({
+    map: texture,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+    sizeAttenuation: true,
+  });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(badgeWorldHeight, badgeWorldHeight, 1);
+  sprite.renderOrder = 1000;
+  return sprite;
+}
+
+function createSlicingAxisGizmo(
+  stationarySize: Vec3,
+  activeSliceAxis: SliceAxis,
+  spinAxis: SliceAxis,
+  angleDeg: number,
+  resolvedShift: Vec3
+): THREE.Group {
+  const gizmo = new THREE.Group();
+  // Pivot center in slicing-space `inner` coordinates maps straight to (0, stationarySize.y * 0.5, 0)
+  gizmo.position.set(-resolvedShift.x, -resolvedShift.y, -resolvedShift.z);
+
+  const maxDim = Math.max(stationarySize.x, stationarySize.y, stationarySize.z, 80);
+  const axisReach = maxDim * 0.55;
+  const badgeSize = Math.max(maxDim * 0.04, 17);
+  const isRotated = normalizeRotationDeg(angleDeg) >= 1e-3;
+
+  // Rotation orbit ring perpendicular to `spinAxis` so rotation plane is visually clear
+  const ringRadius = maxDim * 0.50;
+  const ringPts: THREE.Vector3[] = [];
+  const segs = 64;
+  for (let i = 0; i <= segs; i++) {
+    const t = (i / segs) * Math.PI * 2;
+    const c = Math.cos(t) * ringRadius;
+    const s = Math.sin(t) * ringRadius;
+    if (spinAxis === 'X') ringPts.push(new THREE.Vector3(0, c, s));
+    else if (spinAxis === 'Y') ringPts.push(new THREE.Vector3(c, 0, s));
+    else ringPts.push(new THREE.Vector3(c, s, 0));
+  }
+  const ringGeom = new THREE.BufferGeometry().setFromPoints(ringPts);
+  const ringMat = new THREE.LineBasicMaterial({
+    color: new THREE.Color(isRotated ? '#136355' : '#64748B'),
+    transparent: true,
+    opacity: isRotated ? 0.55 : 0.25,
+  });
+  gizmo.add(new THREE.Line(ringGeom, ringMat));
+
+  const axesMeta: Array<{ name: SliceAxis; dir: THREE.Vector3; hex: string }> = [
+    { name: 'X', dir: new THREE.Vector3(1, 0, 0), hex: '#DC2626' },
+    { name: 'Y', dir: new THREE.Vector3(0, 1, 0), hex: '#0F766E' },
+    { name: 'Z', dir: new THREE.Vector3(0, 0, 1), hex: '#2563EB' },
+  ];
+
+  const upVec = new THREE.Vector3(0, 1, 0);
+  const coneRadius = Math.max(maxDim * 0.014, 5.5);
+  const coneHeight = coneRadius * 2.8;
+  const shaftRadius = Math.max(maxDim * 0.0042, 1.8);
+
+  for (const ax of axesMeta) {
+    const isPrimary = ax.name === activeSliceAxis;
+    const len = isPrimary ? axisReach * 1.06 : axisReach * 0.92;
+    const col = new THREE.Color(ax.hex);
+
+    // Full-span symmetric guide line
+    const lineGeom = new THREE.BufferGeometry().setFromPoints([
+      ax.dir.clone().multiplyScalar(-len * 0.78),
+      ax.dir.clone().multiplyScalar(len),
+    ]);
+    const lineMat = new THREE.LineBasicMaterial({
+      color: col,
+      transparent: true,
+      opacity: isPrimary ? 0.95 : 0.65,
+    });
+    gizmo.add(new THREE.Line(lineGeom, lineMat));
+
+    // Solid shaft along positive direction for clear orientation cues
+    const shaftLen = Math.max(10, len * 0.55);
+    const r = isPrimary ? shaftRadius * 1.35 : shaftRadius;
+    const shaftGeom = new THREE.CylinderGeometry(r, r, shaftLen, 10);
+    const shaftMat = new THREE.MeshBasicMaterial({
+      color: col,
+      transparent: true,
+      opacity: isPrimary ? 0.95 : 0.72,
+    });
+    const shaft = new THREE.Mesh(shaftGeom, shaftMat);
+    shaft.quaternion.setFromUnitVectors(upVec, ax.dir);
+    shaft.position.copy(ax.dir).multiplyScalar(len - shaftLen * 0.5 - coneHeight * 0.5);
+    gizmo.add(shaft);
+
+    // Arrowhead cone at positive tip
+    const cr = isPrimary ? coneRadius * 1.25 : coneRadius;
+    const ch = isPrimary ? coneHeight * 1.25 : coneHeight;
+    const coneGeom = new THREE.ConeGeometry(cr, ch, 12);
+    const coneMat = new THREE.MeshBasicMaterial({ color: col });
+    const cone = new THREE.Mesh(coneGeom, coneMat);
+    cone.quaternion.setFromUnitVectors(upVec, ax.dir);
+    cone.position.copy(ax.dir).multiplyScalar(len);
+    gizmo.add(cone);
+
+    // Floating crisp X / Y / Z badge sprite
+    const badge = createAxisBadgeSprite(ax.name, ax.hex, isPrimary, badgeSize);
+    badge.position.copy(ax.dir).multiplyScalar(len + badgeSize * 0.9);
+    gizmo.add(badge);
+  }
+
+  return gizmo;
+}
+
 export function Viewport3D({
   sourceGroup,
   packedMesh,
   previewPackedMesh,
+  unrotatedPreviewMesh,
   targetSize,
+  unrotatedSize,
+  spinAxis = 'Y',
+  axisRotationDeg = 0,
+  pivotShift,
   slices,
   axis,
   sliceVector,
@@ -163,11 +339,14 @@ export function Viewport3D({
   onExplodedChange,
   lang,
   activeModelId,
+  modelSessionKey,
+  framingSize,
   smoothLevel = 'off',
   uploadError,
   onRegisterCaptureFn,
 }: Viewport3DProps) {
   const t = I18N[lang];
+  const stationarySize = unrotatedSize ?? targetSize;
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [showRef, setShowRef] = useState(false);
   const [showCutPlanes, setShowCutPlanes] = useState(true);
@@ -215,7 +394,7 @@ export function Viewport3D({
   const onSelectSliceRef = useRef(onSelectSlice);
   const targetSizeRef = useRef(targetSize);
   const viewModeRef = useRef(viewMode);
-  const lastFramedGroupRef = useRef<THREE.Group | null>(null);
+  const lastFramedKeyRef = useRef<string>('');
   const lastFramedMaxDimRef = useRef<number>(0);
   const gridRef = useRef<THREE.GridHelper | null>(null);
   const contactDiscRef = useRef<THREE.Mesh | null>(null);
@@ -571,18 +750,23 @@ export function Viewport3D({
       disposeObject3D(ch);
       holder.remove(ch);
     }
-    if (!showHeatmap || !displayPackedMesh || displayPackedMesh.triangleCount === 0) {
+    const heatSourceMesh =
+      unrotatedPreviewMesh && unrotatedPreviewMesh.triangleCount > 0
+        ? unrotatedPreviewMesh
+        : displayPackedMesh;
+    if (!showHeatmap || !heatSourceMesh || heatSourceMesh.triangleCount === 0) {
       holder.visible = false;
       requestRenderRef.current?.();
       return;
     }
 
-    // Use solid vertex-clustered mesh (never stride-dropped confetti!) for crisp continuous heatmap
+    // Use solid vertex-clustered stationary mesh for crisp continuous heatmap
     const heatMeshSrc =
-      displayPackedMesh.triangleCount > 120_000
-        ? simplifyPackedMesh(displayPackedMesh, 110_000)
-        : displayPackedMesh;
+      heatSourceMesh.triangleCount > 120_000
+        ? simplifyPackedMesh(heatSourceMesh, 110_000)
+        : heatSourceMesh;
 
+    const normDeg = normalizeRotationDeg(axisRotationDeg);
     const totalPlan = slices.reduce((sum, s) => sum + s.thickness, 0) || 1;
     const axisSpan = axis === 'X' ? targetSize.x : axis === 'Y' ? targetSize.y : targetSize.z;
     const fitRatio = axisSpan / totalPlan;
@@ -590,19 +774,26 @@ export function Viewport3D({
       .filter((s) => s.flippedOnMachine)
       .map((s) => ({ start: s.offsetStart * fitRatio, end: s.offsetEnd * fitRatio }));
 
-    const toolDir: Vec3 =
+    const baseToolDir: Vec3 =
       axis === 'X' ? { x: 1, y: 0, z: 0 } : axis === 'Z' ? { x: 0, y: 0, z: 1 } : { x: 0, y: 1, z: 0 };
-    const mask = computeTriangleUndercutMask(heatMeshSrc, toolDir, {
-      axis,
-      targetSize,
-      flippedBands,
-    });
+    const toolDir = rotateDirectionAroundAxis(baseToolDir, spinAxis, normDeg);
+    const mask = computeTriangleUndercutMask(
+      heatMeshSrc,
+      toolDir,
+      normDeg < 1e-4
+        ? {
+            axis,
+            targetSize: stationarySize,
+            flippedBands,
+          }
+        : undefined
+    );
     const n = heatMeshSrc.triangleCount;
     const pos = heatMeshSrc.positions;
     const b = heatMeshSrc.bounds;
-    const sx = b.size.x > 1e-6 ? targetSize.x / b.size.x : 1;
-    const sy = b.size.y > 1e-6 ? targetSize.y / b.size.y : 1;
-    const sz = b.size.z > 1e-6 ? targetSize.z / b.size.z : 1;
+    const sx = b.size.x > 1e-6 ? stationarySize.x / b.size.x : 1;
+    const sy = b.size.y > 1e-6 ? stationarySize.y / b.size.y : 1;
+    const sz = b.size.z > 1e-6 ? stationarySize.z / b.size.z : 1;
 
     const verts = new Float32Array(n * 9);
     const colors = new Float32Array(n * 9);
@@ -658,7 +849,7 @@ export function Viewport3D({
     if (modelHolderRef.current) modelHolderRef.current.visible = false;
     if (sliceHolderRef.current) sliceHolderRef.current.visible = false;
     requestRenderRef.current?.();
-  }, [showHeatmap, displayPackedMesh, targetSize, axis, slices, smoothLevel]);
+  }, [showHeatmap, unrotatedPreviewMesh, displayPackedMesh, stationarySize, targetSize, axis, spinAxis, axisRotationDeg, slices, smoothLevel]);
 
   // Update source solid model when model or target size changes
   useEffect(() => {
@@ -679,9 +870,9 @@ export function Viewport3D({
       clone.position.set(-center.x, -box.min.y, -center.z);
       const scaleWrap = new THREE.Group();
       scaleWrap.add(clone);
-      const sx = size.x > 0.001 ? targetSize.x / size.x : 1;
-      const sy = size.y > 0.001 ? targetSize.y / size.y : 1;
-      const sz = size.z > 0.001 ? targetSize.z / size.z : 1;
+      const sx = size.x > 0.001 ? stationarySize.x / size.x : 1;
+      const sy = size.y > 0.001 ? stationarySize.y / size.y : 1;
+      const sz = size.z > 0.001 ? stationarySize.z / size.z : 1;
       scaleWrap.scale.set(sx, sy, sz);
       scaleWrap.traverse((c) => {
         if (c instanceof THREE.Mesh) {
@@ -704,15 +895,18 @@ export function Viewport3D({
       holder.add(scaleWrap);
     }
 
-    // Auto-frame camera, clipping planes, and studio floor grid whenever a new model loads or scales significantly
-    const maxDim = Math.max(targetSize.x, targetSize.y, targetSize.z, 40);
+    // Auto-frame camera, clipping planes, and studio floor grid when a new model loads or unrotated dimensions change substantially
+    const refFrameSize = framingSize ?? stationarySize;
+    const frameKey = modelSessionKey ?? activeModelId;
+    const frameMaxDim = Math.max(refFrameSize.x, refFrameSize.y, refFrameSize.z, 40);
+    const maxDim = Math.max(stationarySize.x, stationarySize.y, stationarySize.z, 40);
     const scaleDelta =
       lastFramedMaxDimRef.current > 0
-        ? Math.abs(maxDim - lastFramedMaxDimRef.current) / lastFramedMaxDimRef.current
+        ? Math.abs(frameMaxDim - lastFramedMaxDimRef.current) / lastFramedMaxDimRef.current
         : 1;
-    if (lastFramedGroupRef.current !== sourceGroup || scaleDelta > 0.15) {
-      lastFramedGroupRef.current = sourceGroup;
-      lastFramedMaxDimRef.current = maxDim;
+    if (lastFramedKeyRef.current !== frameKey || scaleDelta > 0.15) {
+      lastFramedKeyRef.current = frameKey;
+      lastFramedMaxDimRef.current = frameMaxDim;
       const camera = cameraRef.current;
       const controls = controlsRef.current;
       if (camera && controls) {
@@ -721,7 +915,7 @@ export function Viewport3D({
         camera.updateProjectionMatrix();
         controls.minDistance = Math.max(20, maxDim * 0.25);
         controls.maxDistance = Math.max(5500, maxDim * 8);
-        const cy = Math.max(1, targetSize.y * 0.48);
+        const cy = Math.max(1, stationarySize.y * 0.48);
         camera.position.set(-maxDim * 1.55, cy + maxDim * 0.85, maxDim * 1.72);
         controls.target.set(0, cy, 0);
         controls.update();
@@ -736,15 +930,14 @@ export function Viewport3D({
       }
     }
 
-    const noSlicesFallback =
-      viewMode === 'sliced' && (sliceHolderRef.current?.children.length ?? 0) === 0;
+    const noSlicesFallback = viewMode === 'sliced' && sliceMeshesRef.current.length === 0;
     holder.visible =
       !showHeatmap &&
       (viewMode === 'solid' || viewMode === 'hybrid' || viewMode === 'wireframe' || noSlicesFallback);
     requestRenderRef.current?.();
-  }, [sourceGroup, targetSize, viewMode, showHeatmap]);
+  }, [sourceGroup, stationarySize, viewMode, showHeatmap, modelSessionKey, activeModelId, framingSize]);
 
-  // Rebuild 3D carved CNC slabs OR flat 2D extruded laser slabs whenever inputs change
+  // Rebuild 3D carved CNC slabs OR flat 2D extruded laser slabs rotated via inverse pivot so model footprint stays stationary
   useEffect(() => {
     const holder = sliceHolderRef.current;
     if (!holder) return;
@@ -754,6 +947,16 @@ export function Viewport3D({
       holder.remove(ch);
     }
     sliceMeshesRef.current = [];
+
+    const slicePivot = createPivotGroupPair(
+      stationarySize,
+      targetSize,
+      spinAxis,
+      axisRotationDeg,
+      pivotShift
+    );
+    holder.add(slicePivot.outer);
+    const slabContainer = slicePivot.inner;
 
     const totalPlan = slices.reduce((sum, s) => sum + s.thickness, 0);
     const axisSpan = axis === 'X' ? targetSize.x : axis === 'Y' ? targetSize.y : targetSize.z;
@@ -849,7 +1052,7 @@ export function Viewport3D({
         else if (axis === 'X') group.position.x += (slab.sliceIndex - midIdx) * gap;
         else group.position.z += (slab.sliceIndex - midIdx) * gap;
 
-        holder.add(group);
+        slabContainer.add(group);
         sliceMeshesRef.current.push({
           mesh: group,
           sliceIndex: slab.sliceIndex,
@@ -982,12 +1185,12 @@ export function Viewport3D({
         else if (axis === 'X') group.position.x += (idx - midIdx) * gap;
         else group.position.z += (idx - midIdx) * gap;
 
-        holder.add(group);
+        slabContainer.add(group);
         sliceMeshesRef.current.push({ mesh: group, sliceIndex: idx, basePos, sliceId: slice.id });
       });
     }
 
-    const hasSlabs = holder.children.length > 0;
+    const hasSlabs = sliceMeshesRef.current.length > 0;
     holder.visible = !showHeatmap && (viewMode === 'sliced' || viewMode === 'hybrid');
     if (modelHolderRef.current && !showHeatmap) {
       modelHolderRef.current.visible =
@@ -997,7 +1200,7 @@ export function Viewport3D({
         (viewMode === 'sliced' && !hasSlabs);
     }
     requestRenderRef.current?.();
-  }, [slices, carvedSlabs, sliceGeometryMode, axis, targetSize, materialPreset, selectedSliceId, viewMode, showHeatmap, colorSlicesMode, smoothLevel]);
+  }, [slices, carvedSlabs, sliceGeometryMode, axis, stationarySize, targetSize, spinAxis, axisRotationDeg, pivotShift, materialPreset, selectedSliceId, viewMode, showHeatmap, colorSlicesMode, smoothLevel]);
 
   // Rebuild crisp 3D contour cut lines, bounding cut-plane frames, and optional slice labels
   // across ALL models (procedural & huge STLs) and ALL view modes (solid, hybrid, sliced, wireframe)
@@ -1015,6 +1218,28 @@ export function Viewport3D({
       holder.visible = false;
       requestRenderRef.current?.();
       return;
+    }
+
+    const cutPivot = createPivotGroupPair(
+      stationarySize,
+      targetSize,
+      spinAxis,
+      axisRotationDeg,
+      pivotShift
+    );
+    holder.add(cutPivot.outer);
+    const cutContainer = cutPivot.inner;
+
+    if (showCutPlanes) {
+      cutContainer.add(
+        createSlicingAxisGizmo(
+          stationarySize,
+          axis,
+          spinAxis,
+          axisRotationDeg,
+          cutPivot.resolvedShift
+        )
+      );
     }
 
     const totalPlan = slices.reduce((sum, s) => sum + s.thickness, 0) || 1;
@@ -1190,7 +1415,7 @@ export function Viewport3D({
         else sliceGroup.position.z += (idx - midIdx) * gap;
       }
 
-      holder.add(sliceGroup);
+      cutContainer.add(sliceGroup);
       cutPlaneItemsRef.current.push({ group: sliceGroup, sliceIndex: idx, basePos });
     });
 
@@ -1205,7 +1430,11 @@ export function Viewport3D({
     colorSlicesMode,
     slices,
     axis,
+    stationarySize,
     targetSize,
+    spinAxis,
+    axisRotationDeg,
+    pivotShift,
     sliceVector,
     selectedSliceId,
     viewMode,
@@ -1221,8 +1450,8 @@ export function Viewport3D({
     const camera = cameraRef.current;
     const controls = controlsRef.current;
     if (!camera || !controls) return;
-    const maxDim = Math.max(targetSize.x, targetSize.y, targetSize.z, 40);
-    const cy = Math.max(1, targetSize.y * 0.48);
+    const maxDim = Math.max(stationarySize.x, stationarySize.y, stationarySize.z, 40);
+    const cy = Math.max(1, stationarySize.y * 0.48);
     camera.near = Math.max(0.5, maxDim / 500);
     camera.far = Math.max(20000, maxDim * 25);
     camera.updateProjectionMatrix();
@@ -1236,8 +1465,8 @@ export function Viewport3D({
     const camera = cameraRef.current;
     const controls = controlsRef.current;
     if (!camera || !controls) return;
-    const d = Math.max(targetSize.x, targetSize.y, targetSize.z, 40) * 1.8;
-    const cy = Math.max(1, targetSize.y * 0.45);
+    const d = Math.max(stationarySize.x, stationarySize.y, stationarySize.z, 40) * 1.8;
+    const cy = Math.max(1, stationarySize.y * 0.45);
     if (preset === 'front') camera.position.set(0, cy, d);
     else if (preset === 'top') camera.position.set(0, d * 1.25, Math.max(1, d * 0.02));
     else if (preset === 'side') camera.position.set(-d, cy, 0);
@@ -1257,6 +1486,8 @@ export function Viewport3D({
       data-color-mode={colorSlicesMode ? 'multicolor' : 'material'}
       data-flipped-count={flippedCount}
       data-smooth-level={smoothLevel}
+      data-spin-axis={spinAxis}
+      data-spin-deg={Math.round(normalizeRotationDeg(axisRotationDeg))}
     >
       {/* Dedicated empty mount div for Three.js WebGL canvas */}
       <div

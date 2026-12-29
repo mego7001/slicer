@@ -43,8 +43,10 @@ import {
 import {
   analyzeMeshQuality,
   autoAlignToBed,
+  normalizeRotationDeg,
   repairPackedMesh,
   rotatePackedMeshArbitrary,
+  transformPackedMeshScaleAndAxisRotation,
 } from './utils/meshQuality';
 import { getCreaseAngleForSmoothing, smoothPackedMesh } from './utils/meshSmooth';
 import {
@@ -129,7 +131,9 @@ export default function App() {
   } | null>(null);
   const [sourceGroup, setSourceGroup] = useState<THREE.Group | null>(null);
   const rawProceduralGroupRef = useRef<THREE.Group | null>(null);
-  const [rawPackedMesh, setRawPackedMesh] = useState<PackedMesh>(EMPTY_PACKED_MESH);
+  const [baseRawMesh, setBaseRawMesh] = useState<PackedMesh>(EMPTY_PACKED_MESH);
+  const [spinAxis, setSpinAxis] = useState<SliceAxis>('Z');
+  const [axisRotationDeg, setAxisRotationDeg] = useState<number>(0);
   const [smoothLevel, setSmoothLevel] = useState<SmoothingLevel>('off');
   const [autoSmoothOnUpload, setAutoSmoothOnUpload] = useState<boolean>(
     initialPrefs.autoSmoothOnUpload !== undefined ? Boolean(initialPrefs.autoSmoothOnUpload) : true
@@ -137,7 +141,7 @@ export default function App() {
   const [preserveSharpEdges, setPreserveSharpEdges] = useState<boolean>(false);
   const [previewPackedMesh, setPreviewPackedMesh] = useState<PackedMesh | undefined>(undefined);
   const [baseSizeMm, setBaseSizeMm] = useState<Vec3>({ x: 1400, y: 980, z: 720 });
-  const [targetSize, setTargetSize] = useState<Vec3>({ x: 1400, y: 980, z: 720 });
+  const [unrotatedTargetSize, setUnrotatedTargetSize] = useState<Vec3>({ x: 1400, y: 980, z: 720 });
   const [lockAspect, setLockAspect] = useState(true);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<UploadProgressInfo | null>(null);
@@ -243,16 +247,29 @@ export default function App() {
 
   const t = I18N[lang];
 
-  // Derive non-destructive smoothed mesh from rawPackedMesh whenever smoothing level changes
+  // Derive smoothed base mesh once per model/smoothing edit, then apply lossless 0-360° axis rotation
   const smoothOutput = useMemo(
     () =>
-      smoothPackedMesh(rawPackedMesh, {
+      smoothPackedMesh(baseRawMesh, {
         level: smoothLevel,
         preserveSharpEdges,
       }),
-    [rawPackedMesh, smoothLevel, preserveSharpEdges]
+    [baseRawMesh, smoothLevel, preserveSharpEdges]
   );
-  const packedMesh = smoothOutput.mesh;
+
+  const rotatedState = useMemo(
+    () =>
+      transformPackedMeshScaleAndAxisRotation(
+        smoothOutput.mesh,
+        unrotatedTargetSize,
+        spinAxis,
+        -axisRotationDeg
+      ),
+    [smoothOutput.mesh, unrotatedTargetSize, spinAxis, axisRotationDeg]
+  );
+  const packedMesh = rotatedState.mesh;
+  const targetSize = rotatedState.rotatedSize;
+  const pivotShift = rotatedState.pivotShift;
 
   // Build initial/restored procedural model
   useEffect(() => {
@@ -263,23 +280,26 @@ export default function App() {
     }
     rawProceduralGroupRef.current = built.group;
     const builtMesh = trianglesToPackedMesh(built.triangles);
-    setRawPackedMesh(builtMesh);
+    setBaseRawMesh(builtMesh);
+    setAxisRotationDeg(0);
     setSmoothLevel('off');
     setCustomModelMeta(null);
     setBaseSizeMm(built.defaultSizeMm);
-    setTargetSize(built.defaultSizeMm);
+    setUnrotatedTargetSize(built.defaultSizeMm);
     setUploadError(null);
     setRepairNotice(null);
     setParts([]);
     const axisLen =
       axis === 'X' ? built.defaultSizeMm.x : axis === 'Y' ? built.defaultSizeMm.y : built.defaultSizeMm.z;
+    prevSyncedAxisSpanRef.current = axisLen;
     setSlicePlan(buildUniformSlicePlan(axisLen, globalThickness, lastSlicePolicy, lastSliceMinMm));
     setSelectedSliceId(null);
   }, [activeModelId]);
 
-  // Synchronize 3D display group & lightweight preview mesh whenever packedMesh or smoothLevel updates
+  // Synchronize stationary 3D display group & vertex-clustered preview mesh ONLY when base mesh or smoothing changes
   useEffect(() => {
-    if (packedMesh.triangleCount === 0) return;
+    const baseMesh = smoothOutput.mesh;
+    if (baseMesh.triangleCount === 0) return;
     if (activeModelId !== 'custom' && smoothLevel === 'off' && rawProceduralGroupRef.current) {
       const multiGroup = rawProceduralGroupRef.current;
       setSourceGroup((prev) => {
@@ -288,14 +308,14 @@ export default function App() {
         }
         return multiGroup;
       });
-      setPreviewPackedMesh(packedMesh);
+      setPreviewPackedMesh(baseMesh);
       return;
     }
 
     const label = activeModelId === 'custom' && customModelName ? customModelName : activeModelId;
     const smoothCreaseDeg =
       smoothLevel === 'off' ? undefined : getCreaseAngleForSmoothing(smoothLevel);
-    const { group, isDecimated, previewMesh } = buildDisplayGroupFromPackedMesh(packedMesh, label, {
+    const { group, isDecimated, previewMesh } = buildDisplayGroupFromPackedMesh(baseMesh, label, {
       smoothCreaseDeg,
     });
     setPreviewPackedMesh(previewMesh);
@@ -308,13 +328,37 @@ export default function App() {
         prevMeta
           ? {
               ...prevMeta,
-              triangles: packedMesh.triangleCount,
+              triangles: baseMesh.triangleCount,
               isDecimated,
             }
           : prevMeta
       );
     }
-  }, [packedMesh, smoothLevel, activeModelId, customModelName]);
+  }, [smoothOutput.mesh, smoothLevel, activeModelId, customModelName]);
+
+  // Keep lightweight slicing-space preview mesh synced for instant 3D slab clipping during 0-360° rotation
+  const slicingPreviewMesh = useMemo(() => {
+    if (!previewPackedMesh || previewPackedMesh.triangleCount === 0) return packedMesh;
+    if (normalizeRotationDeg(axisRotationDeg) < 1e-4) return previewPackedMesh;
+    return transformPackedMeshScaleAndAxisRotation(
+      previewPackedMesh,
+      unrotatedTargetSize,
+      spinAxis,
+      -axisRotationDeg
+    ).mesh;
+  }, [previewPackedMesh, unrotatedTargetSize, spinAxis, axisRotationDeg, packedMesh]);
+
+  // Automatically respan slice bands when rotated cut-plane projection height changes (e.g. spinAxis !== axis)
+  const prevSyncedAxisSpanRef = useRef<number>(980);
+  const currentAxisSpan = axis === 'X' ? targetSize.x : axis === 'Y' ? targetSize.y : targetSize.z;
+  useEffect(() => {
+    if (currentAxisSpan <= 0) return;
+    if (Math.abs(currentAxisSpan - prevSyncedAxisSpanRef.current) > 1.5) {
+      prevSyncedAxisSpanRef.current = currentAxisSpan;
+      setSlicePlan(buildUniformSlicePlan(currentAxisSpan, globalThickness, lastSlicePolicy, lastSliceMinMm));
+      setSelectedSliceId(null);
+    }
+  }, [currentAxisSpan, globalThickness, lastSlicePolicy, lastSliceMinMm]);
 
   const handleCancelUpload = () => {
     uploadAbortRef.current?.abort();
@@ -359,7 +403,8 @@ export default function App() {
         disposeObject3D(rawProceduralGroupRef.current);
         rawProceduralGroupRef.current = null;
       }
-      setRawPackedMesh(loaded.packedMesh);
+      setBaseRawMesh(loaded.packedMesh);
+      setAxisRotationDeg(0);
       setSmoothLevel(autoSmoothOnUpload ? 'medium' : 'off');
       setCustomModelMeta({
         triangles: loaded.packedMesh.triangleCount,
@@ -367,7 +412,7 @@ export default function App() {
         isDecimated: loaded.isDecimatedPreview,
       });
       setBaseSizeMm(loaded.defaultSizeMm);
-      setTargetSize(loaded.defaultSizeMm);
+      setUnrotatedTargetSize(loaded.defaultSizeMm);
       setCustomModelName(loaded.name);
       setActiveModelId('custom');
       setRepairNotice(null);
@@ -385,6 +430,7 @@ export default function App() {
       if (effectiveThickness !== globalThickness) {
         setGlobalThickness(effectiveThickness);
       }
+      prevSyncedAxisSpanRef.current = axisLen;
       setSlicePlan(buildUniformSlicePlan(axisLen, effectiveThickness, lastSlicePolicy, lastSliceMinMm));
       setSelectedSliceId(null);
       setActiveStage('model');
@@ -439,7 +485,8 @@ export default function App() {
       disposeObject3D(rawProceduralGroupRef.current);
       rawProceduralGroupRef.current = null;
     }
-    setRawPackedMesh(nextMesh);
+    setBaseRawMesh(nextMesh);
+    setAxisRotationDeg(0);
     setParts([]);
     const maxOld = Math.max(targetSize.x, targetSize.y, targetSize.z, 1);
     const maxNew = Math.max(nextMesh.bounds.size.x, nextMesh.bounds.size.y, nextMesh.bounds.size.z, 1);
@@ -450,20 +497,20 @@ export default function App() {
       z: Math.max(20, Math.round(nextMesh.bounds.size.z * scaleFactor)),
     };
     setBaseSizeMm(nextMesh.bounds.size);
-    setTargetSize(fittedSize);
+    setUnrotatedTargetSize(fittedSize);
     const axisLen = axis === 'X' ? fittedSize.x : axis === 'Y' ? fittedSize.y : fittedSize.z;
     setSlicePlan(buildUniformSlicePlan(axisLen, globalThickness, lastSlicePolicy, lastSliceMinMm));
     setSelectedSliceId(null);
   };
 
   const handleAutoRepair = () => {
-    if (rawPackedMesh.triangleCount === 0) return;
-    const repaired = repairPackedMesh(rawPackedMesh);
+    if (baseRawMesh.triangleCount === 0) return;
+    const repaired = repairPackedMesh(baseRawMesh);
     if (rawProceduralGroupRef.current) {
       disposeObject3D(rawProceduralGroupRef.current);
       rawProceduralGroupRef.current = null;
     }
-    setRawPackedMesh(repaired.mesh);
+    setBaseRawMesh(repaired.mesh);
     setParts([]);
     setRepairNotice(
       lang === 'ar'
@@ -473,17 +520,17 @@ export default function App() {
   };
 
   const handleAutoAlignToBed = () => {
-    if (rawPackedMesh.triangleCount === 0) return;
-    const aligned = autoAlignToBed(rawPackedMesh);
+    if (baseRawMesh.triangleCount === 0) return;
+    const aligned = autoAlignToBed(baseRawMesh);
     applyMeshReplacement(aligned.mesh);
     setRepairNotice(lang === 'ar' ? 'تمت محاذاة أكبر قاعدة مسطحة مع الطاولة.' : 'Aligned largest base flat to bed.');
   };
 
   const handleFindBestOrientation = () => {
-    if (rawPackedMesh.triangleCount === 0) return;
-    const rec = findOptimalOrientation(rawPackedMesh, axis);
+    if (packedMesh.triangleCount === 0) return;
+    const rec = findOptimalOrientation(packedMesh, axis);
     if (Math.abs(rec.rotXDeg) > 0 || Math.abs(rec.rotYDeg) > 0) {
-      const rotated = rotatePackedMeshArbitrary(rawPackedMesh, rec.rotXDeg, rec.rotYDeg, 0);
+      const rotated = rotatePackedMeshArbitrary(packedMesh, rec.rotXDeg, rec.rotYDeg, 0);
       applyMeshReplacement(rotated);
     }
     setOrientationNote(
@@ -495,10 +542,16 @@ export default function App() {
 
   const handleRotateSlicingAxis = (targetAxis: SliceAxis) => {
     setAxis(targetAxis);
+    setAxisRotationDeg(0);
     setSliceVector({ mode: 'axis', tiltADeg: 0, tiltBDeg: 0 });
     setShowHeatmap(false);
     const axisLen =
-      targetAxis === 'X' ? targetSize.x : targetAxis === 'Y' ? targetSize.y : targetSize.z;
+      targetAxis === 'X'
+        ? unrotatedTargetSize.x
+        : targetAxis === 'Y'
+          ? unrotatedTargetSize.y
+          : unrotatedTargetSize.z;
+    prevSyncedAxisSpanRef.current = axisLen;
     setSlicePlan(buildUniformSlicePlan(axisLen, globalThickness, lastSlicePolicy, lastSliceMinMm));
     setSelectedSliceId(null);
   };
@@ -506,38 +559,37 @@ export default function App() {
   const handleLastSlicePolicyChange = (policy: LastSlicePolicy) => {
     setLastSlicePolicy(policy);
     const axisLen = axis === 'X' ? targetSize.x : axis === 'Y' ? targetSize.y : targetSize.z;
+    prevSyncedAxisSpanRef.current = axisLen;
     setSlicePlan(buildUniformSlicePlan(axisLen, globalThickness, policy, lastSliceMinMm));
   };
 
   const handleLastSliceMinMmChange = (val: number) => {
     setLastSliceMinMm(val);
     const axisLen = axis === 'X' ? targetSize.x : axis === 'Y' ? targetSize.y : targetSize.z;
+    prevSyncedAxisSpanRef.current = axisLen;
     setSlicePlan(buildUniformSlicePlan(axisLen, globalThickness, lastSlicePolicy, val));
   };
 
   const handleChangeTargetDim = (key: 'x' | 'y' | 'z', valMm: number) => {
     const safeVal = Math.max(20, Math.min(10000, Math.round(valMm)));
-    setTargetSize((prev) => {
-      let next: Vec3;
+    setUnrotatedTargetSize((prev) => {
       if (lockAspect && baseSizeMm[key] > 0.01) {
         const ratio = safeVal / baseSizeMm[key];
-        next = {
+        return {
           x: Math.max(20, Math.round(baseSizeMm.x * ratio)),
           y: Math.max(20, Math.round(baseSizeMm.y * ratio)),
           z: Math.max(20, Math.round(baseSizeMm.z * ratio)),
         };
-      } else {
-        next = { ...prev, [key]: safeVal };
       }
-      const nextAxisLen = axis === 'X' ? next.x : axis === 'Y' ? next.y : next.z;
-      setSlicePlan(buildUniformSlicePlan(nextAxisLen, globalThickness, lastSlicePolicy, lastSliceMinMm));
-      return next;
+      return { ...prev, [key]: safeVal };
     });
   };
 
   const handleResetTargetSize = () => {
-    setTargetSize(baseSizeMm);
+    setAxisRotationDeg(0);
+    setUnrotatedTargetSize(baseSizeMm);
     const nextAxisLen = axis === 'X' ? baseSizeMm.x : axis === 'Y' ? baseSizeMm.y : baseSizeMm.z;
+    prevSyncedAxisSpanRef.current = nextAxisLen;
     setSlicePlan(buildUniformSlicePlan(nextAxisLen, globalThickness, lastSlicePolicy, lastSliceMinMm));
   };
 
@@ -596,7 +648,7 @@ export default function App() {
     ]
   );
 
-  const meshQuality = useMemo(() => analyzeMeshQuality(packedMesh), [packedMesh]);
+  const meshQuality = useMemo(() => analyzeMeshQuality(baseRawMesh), [baseRawMesh]);
   const undercuts = useMemo(
     () => analyzeSliceUndercuts(rawSlices, packedMesh, targetSize, axis),
     [rawSlices, packedMesh, targetSize, axis]
@@ -912,8 +964,12 @@ export default function App() {
               axis={axis}
               onAxisChange={handleRotateSlicingAxis}
               onRotateSlicingAxis={handleRotateSlicingAxis}
+              spinAxis={spinAxis}
+              onSpinAxisChange={setSpinAxis}
+              axisRotationDeg={axisRotationDeg}
+              onAxisRotationDegChange={setAxisRotationDeg}
               axisComparison={axisComparison}
-              targetSize={targetSize}
+              targetSize={unrotatedTargetSize}
               baseSizeMm={baseSizeMm}
               lockAspect={lockAspect}
               onToggleLockAspect={() => setLockAspect((v) => !v)}
@@ -958,7 +1014,7 @@ export default function App() {
               smoothSharpnessInfo={{
                 beforeDeg: smoothOutput.beforeSharpnessDeg,
                 afterDeg: smoothOutput.afterSharpnessDeg,
-                triangleCount: packedMesh.triangleCount,
+                triangleCount: smoothOutput.mesh.triangleCount,
               }}
             />
           )}
@@ -968,8 +1024,15 @@ export default function App() {
             <Viewport3D
               sourceGroup={sourceGroup}
               packedMesh={packedMesh}
-              previewPackedMesh={previewPackedMesh}
+              previewPackedMesh={slicingPreviewMesh}
+              unrotatedPreviewMesh={previewPackedMesh}
               targetSize={targetSize}
+              unrotatedSize={unrotatedTargetSize}
+              framingSize={unrotatedTargetSize}
+              spinAxis={spinAxis}
+              axisRotationDeg={axisRotationDeg}
+              pivotShift={pivotShift}
+              modelSessionKey={`${activeModelId}:${customModelName ?? ''}`}
               slices={slices}
               axis={axis}
               sliceVector={sliceVector}
@@ -1039,7 +1102,7 @@ export default function App() {
             <div className="flex-1 min-w-0 h-full overflow-hidden">
               <PartsSegmentationPanel
                 modelName={modelDisplayName}
-                packedMesh={packedMesh}
+                packedMesh={smoothOutput.mesh}
                 parts={parts}
                 onPartsChange={setParts}
                 groundToZ0={machining.exportGroundToZ0}

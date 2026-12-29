@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Box,
@@ -71,6 +71,10 @@ export interface StudioRailDrawerProps {
   axis: SliceAxis;
   onAxisChange: (ax: SliceAxis) => void;
   onRotateSlicingAxis: (ax: SliceAxis) => void;
+  spinAxis: SliceAxis;
+  onSpinAxisChange: (ax: SliceAxis) => void;
+  axisRotationDeg: number;
+  onAxisRotationDegChange: (deg: number) => void;
   axisComparison: AxisAnalysis[];
   targetSize: Vec3;
   baseSizeMm?: Vec3;
@@ -149,6 +153,10 @@ export function StudioRailDrawer({
   axis,
   onAxisChange,
   onRotateSlicingAxis,
+  spinAxis,
+  onSpinAxisChange,
+  axisRotationDeg,
+  onAxisRotationDegChange,
   axisComparison,
   targetSize,
   baseSizeMm,
@@ -192,6 +200,38 @@ export function StudioRailDrawer({
   const t = I18N[lang];
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [draftAngleDeg, setDraftAngleDeg] = useState<number>(axisRotationDeg);
+  const angleDebounceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setDraftAngleDeg(axisRotationDeg);
+  }, [axisRotationDeg]);
+
+  useEffect(
+    () => () => {
+      if (angleDebounceRef.current !== null) {
+        window.clearTimeout(angleDebounceRef.current);
+      }
+    },
+    []
+  );
+
+  const commitAxisRotationDeg = (rawDeg: number, immediate = false) => {
+    const clamped = Math.max(0, Math.min(360, Math.round(rawDeg)));
+    setDraftAngleDeg(clamped);
+    if (angleDebounceRef.current !== null) {
+      window.clearTimeout(angleDebounceRef.current);
+      angleDebounceRef.current = null;
+    }
+    const isHeavy = (customModelMeta?.triangles ?? meshQuality.triangleCount) > 35_000;
+    if (immediate || !isHeavy) {
+      onAxisRotationDegChange(clamped);
+    } else {
+      angleDebounceRef.current = window.setTimeout(() => {
+        onAxisRotationDegChange(clamped);
+      }, 90);
+    }
+  };
 
   const unitFactor = unitToMmFactor(unit);
   const unitLabel = unit === 'cm' ? t.unitCm : unit === 'in' ? t.unitIn : t.unitMm;
@@ -301,6 +341,135 @@ export function StudioRailDrawer({
     </section>
   );
 
+  const renderAxisRotation360Control = (idPrefix: string) => {
+    const isRotated = draftAngleDeg % 360 !== 0;
+    return (
+      <section
+        className="rounded-lg border border-[#D9E0E7] bg-[#F8FAFB] p-3 space-y-2.5"
+        data-testid={`${idPrefix}-rotate-360-section`}
+        aria-label={t.rotate360Section}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-bold text-[#141B24] inline-flex items-center gap-1.5 min-w-0 flex-wrap">
+            <RotateCw className="w-3.5 h-3.5 text-[#136355] shrink-0" />
+            <span className="leading-snug">{t.rotate360Section}</span>
+            <span dir="ltr" className="text-[11px] font-mono text-[#667587] whitespace-nowrap">
+              (0°–360°)
+            </span>
+          </span>
+          {isRotated && (
+            <button
+              type="button"
+              onClick={() => commitAxisRotationDeg(0, true)}
+              data-testid={`${idPrefix}-rotate-360-reset`}
+              className="text-[10px] font-semibold text-[#136355] hover:underline shrink-0 cursor-pointer"
+            >
+              {t.rotate360Reset}
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] text-[#667587]">{t.rotate360AxisTag}</span>
+          <div className="flex items-center gap-1" role="group" aria-label={t.rotate360AxisTag}>
+            {(['X', 'Y', 'Z'] as SliceAxis[]).map((ax) => {
+              const active = spinAxis === ax;
+              return (
+                <button
+                  key={ax}
+                  type="button"
+                  data-testid={`${idPrefix}-spin-axis-${ax}`}
+                  onClick={() => onSpinAxisChange(ax)}
+                  aria-pressed={active}
+                  className={`px-2 py-0.5 text-[11px] font-mono font-bold rounded border transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[#136355] border-[#136355] text-white'
+                      : 'border-[#D9E0E7] bg-white hover:bg-[#EAEFF3] text-[#141B24]'
+                  }`}
+                >
+                  {ax}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          <input
+            id={`${idPrefix}-rotate-360-slider`}
+            data-testid={`${idPrefix}-rotate-360-slider`}
+            type="range"
+            min={0}
+            max={360}
+            step={1}
+            dir="ltr"
+            value={draftAngleDeg}
+            aria-label={t.rotate360Section}
+            onChange={(e) => commitAxisRotationDeg(Number(e.target.value))}
+            onPointerUp={(e) =>
+              commitAxisRotationDeg(Number((e.target as HTMLInputElement).value), true)
+            }
+            onKeyUp={(e) =>
+              commitAxisRotationDeg(Number((e.target as HTMLInputElement).value), true)
+            }
+            className="cad-slider flex-1 min-w-0"
+          />
+          <div className="flex items-center gap-1 shrink-0">
+            <input
+              id={`${idPrefix}-rotate-360-input`}
+              data-testid={`${idPrefix}-rotate-360-input`}
+              type="number"
+              min={0}
+              max={360}
+              step={1}
+              value={draftAngleDeg}
+              aria-label={`${t.rotate360Section} (${spinAxis})`}
+              onChange={(e) => {
+                const val = Number(e.target.value);
+                if (Number.isFinite(val)) commitAxisRotationDeg(val, true);
+              }}
+              className="w-14 px-1.5 py-1 text-xs font-mono font-semibold tabular-nums text-center border border-[#D9E0E7] rounded bg-white text-[#141B24] focus:outline-none focus:border-[#136355] dir-ltr"
+            />
+            <span className="text-[11px] font-mono text-[#667587]">°</span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-6 gap-1">
+          {[0, 45, 90, 180, 270, 360].map((deg) => {
+            const active = draftAngleDeg === deg;
+            return (
+              <button
+                key={deg}
+                type="button"
+                onClick={() => commitAxisRotationDeg(deg, true)}
+                className={`py-1 text-[10px] font-mono font-semibold rounded border transition-colors cursor-pointer dir-ltr ${
+                  active
+                    ? 'bg-[#136355] border-[#136355] text-white'
+                    : 'bg-white border-[#D9E0E7] text-[#4B5868] hover:border-[#B8C4D0]'
+                }`}
+              >
+                {deg}°
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center justify-between text-[10px] text-[#4B5868] pt-1.5 border-t border-[#E4EAF0]">
+          <span className="font-mono tabular-nums dir-ltr">
+            {formatDim(nesting.overallMinWidth, unit)}×{formatDim(nesting.overallMinLength, unit)}{' '}
+            {unitLabel}
+          </span>
+          <span className="font-mono tabular-nums">
+            {nesting.totalSheets} {lang === 'ar' ? 'ألواح' : 'sheets'} ·{' '}
+            {nesting.wastePct.toFixed(0)}% {t.waste}
+          </span>
+        </div>
+
+        <p className="text-[10px] leading-snug text-[#667587]">{t.rotate360Hint}</p>
+      </section>
+    );
+  };
+
   const handleRailClick = (toolId: StudioToolId) => {
     if (toolId === 'slices_table') {
       onSelectTool('slices_table');
@@ -321,8 +490,8 @@ export function StudioRailDrawer({
             const Icon = TOOL_ICONS[toolId];
             const isActive = activeTool === toolId;
             const hasAlertBadge =
-              (toolId === 'thermal' && showHeatmap) ||
-              (toolId === 'prep' && smoothLevel !== 'off') ||
+              (toolId === 'thermal' && (showHeatmap || axisRotationDeg % 360 !== 0)) ||
+              (toolId === 'prep' && (smoothLevel !== 'off' || axisRotationDeg % 360 !== 0)) ||
               (toolId === 'slicing' && hollowing.enabled);
 
             return (
@@ -786,6 +955,10 @@ export function StudioRailDrawer({
                     <span>{t.autoAlignBed}</span>
                   </button>
                 </section>
+
+                <hr className="border-[#E8EDF2]" />
+
+                {renderAxisRotation360Control('prep')}
               </div>
             )}
 
@@ -1131,6 +1304,11 @@ export function StudioRailDrawer({
                     </span>
                   </div>
                 </section>
+
+                <hr className="border-[#E8EDF2]" />
+
+                {/* Manual 0-360° Cut-Plane & Axes Rotation around Stationary Model */}
+                {renderAxisRotation360Control('thermal')}
 
                 <hr className="border-[#E8EDF2]" />
 

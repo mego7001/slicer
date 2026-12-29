@@ -253,6 +253,10 @@ export interface Dictionary {
   preserveSharpEdges: string;
   smoothHint: string;
   smoothActiveBadge: string;
+  rotate360Section: string;
+  rotate360Hint: string;
+  rotate360AxisTag: string;
+  rotate360Reset: string;
 }
 
 export const I18N: Record<Language, Dictionary> = {
@@ -509,6 +513,10 @@ export const I18N: Record<Language, Dictionary> = {
     preserveSharpEdges: 'حماية الزوايا القائمة',
     smoothHint: 'ينعّم مثلثات STL والنهايات الحادة لتصبح الأسطح ملساء دون تقليص المقاس',
     smoothActiveBadge: 'ملساء',
+    rotate360Section: 'تدوير خطوط ومحاور التقطيع',
+    rotate360Hint: 'تتحرك خطوط التقطيع ومحاور القص من 0° إلى 360° حول المجسم الثابت لتقارن الوضعيات بصرياً وتختار الأنسب.',
+    rotate360AxisTag: 'الدوران حول محور',
+    rotate360Reset: 'تصفير 0°',
   },
   en: {
     brand: "Maqta'",
@@ -763,6 +771,10 @@ export const I18N: Record<Language, Dictionary> = {
     preserveSharpEdges: 'Preserve sharp 90° edges',
     smoothHint: 'Smooths STL triangle facets & sharp ends without shrinking model size',
     smoothActiveBadge: 'Smooth',
+    rotate360Section: 'Rotate Cut Lines & Axes',
+    rotate360Hint: 'Rotates cut lines, frames, and slicing axes 0°–360° around the stationary model for visual comparison.',
+    rotate360AxisTag: 'Spin Axis',
+    rotate360Reset: 'Reset 0°',
   },
 };
 

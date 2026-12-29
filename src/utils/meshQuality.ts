@@ -555,3 +555,121 @@ export function autoAlignToBed(mesh: PackedMesh): { mesh: PackedMesh; rotXDeg: n
     rotZDeg: best.rz,
   };
 }
+
+export function normalizeRotationDeg(deg: number): number {
+  const mod = ((deg % 360) + 360) % 360;
+  return Math.abs(mod - 360) < 1e-6 ? 0 : mod;
+}
+
+export function rotateDirectionAroundAxis(dir: Vec3, axis: SliceAxis, angleDeg: number): Vec3 {
+  const normDeg = normalizeRotationDeg(angleDeg);
+  if (normDeg < 1e-4) return { ...dir };
+  const rad = (normDeg * Math.PI) / 180;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  if (axis === 'X') {
+    return { x: dir.x, y: dir.y * c - dir.z * s, z: dir.y * s + dir.z * c };
+  }
+  if (axis === 'Y') {
+    return { x: dir.x * c + dir.z * s, y: dir.y, z: -dir.x * s + dir.z * c };
+  }
+  return { x: dir.x * c - dir.y * s, y: dir.x * s + dir.y * c, z: dir.z };
+}
+
+export interface AxisRotationTransformResult {
+  mesh: PackedMesh;
+  rotatedSize: Vec3;
+  /** Translation from Slicing Space back to centered pre-ground rotated space: p_rot = p_slice + pivotShift */
+  pivotShift: Vec3;
+}
+
+/**
+ * Non-destructively scales `baseMesh` to `targetSizeAtZero` and rotates it by
+ * `angleDeg` (0..360) around the chosen `axis`, centering X/Z and grounding minY=0.
+ * Returns `pivotShift` so Viewports can apply the exact inverse pivot rotation to keep
+ * the 3D product stationary while rotating cut planes, contours, and slicing axes.
+ */
+export function transformPackedMeshScaleAndAxisRotation(
+  baseMesh: PackedMesh,
+  targetSizeAtZero: Vec3,
+  axis: SliceAxis,
+  angleDeg: number
+): AxisRotationTransformResult {
+  if (baseMesh.triangleCount === 0) {
+    return {
+      mesh: baseMesh,
+      rotatedSize: targetSizeAtZero,
+      pivotShift: { x: 0, y: -targetSizeAtZero.y * 0.5, z: 0 },
+    };
+  }
+
+  const normDeg = normalizeRotationDeg(angleDeg);
+  if (normDeg < 1e-4) {
+    return {
+      mesh: baseMesh,
+      rotatedSize: targetSizeAtZero,
+      pivotShift: { x: 0, y: -targetSizeAtZero.y * 0.5, z: 0 },
+    };
+  }
+
+  const b0 = baseMesh.bounds;
+  const sx = b0.size.x > 1e-6 ? targetSizeAtZero.x / b0.size.x : 1;
+  const sy = b0.size.y > 1e-6 ? targetSizeAtZero.y / b0.size.y : 1;
+  const sz = b0.size.z > 1e-6 ? targetSizeAtZero.z / b0.size.z : 1;
+
+  const rad = (normDeg * Math.PI) / 180;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+
+  const src = baseMesh.positions;
+  const out = new Float32Array(src.length);
+
+  for (let i = 0; i < src.length; i += 3) {
+    const x0 = (src[i] - b0.center.x) * sx;
+    const y0 = (src[i + 1] - b0.center.y) * sy;
+    const z0 = (src[i + 2] - b0.center.z) * sz;
+
+    if (axis === 'X') {
+      out[i] = x0;
+      out[i + 1] = y0 * c - z0 * s;
+      out[i + 2] = y0 * s + z0 * c;
+    } else if (axis === 'Y') {
+      out[i] = x0 * c + z0 * s;
+      out[i + 1] = y0;
+      out[i + 2] = -x0 * s + z0 * c;
+    } else {
+      out[i] = x0 * c - y0 * s;
+      out[i + 1] = x0 * s + y0 * c;
+      out[i + 2] = z0;
+    }
+  }
+
+  const b = computePackedBounds(out, baseMesh.triangleCount);
+  const cx = (b.min.x + b.max.x) * 0.5;
+  const cz = (b.min.z + b.max.z) * 0.5;
+  const minY = b.min.y;
+  for (let i = 0; i < out.length; i += 3) {
+    out[i] -= cx;
+    out[i + 1] -= minY;
+    out[i + 2] -= cz;
+  }
+
+  const finalBounds = computePackedBounds(out, baseMesh.triangleCount);
+  return {
+    mesh: {
+      positions: out,
+      triangleCount: baseMesh.triangleCount,
+      bounds: finalBounds,
+      fileSizeBytes: baseMesh.fileSizeBytes,
+      format: baseMesh.format,
+    },
+    rotatedSize: {
+      x: Math.max(1, Math.round(finalBounds.size.x)),
+      y: Math.max(1, Math.round(finalBounds.size.y)),
+      z: Math.max(1, Math.round(finalBounds.size.z)),
+    },
+    pivotShift: { x: cx, y: minY, z: cz },
+  };
+}
+
+
