@@ -216,6 +216,7 @@ export function Viewport3D({
   const targetSizeRef = useRef(targetSize);
   const viewModeRef = useRef(viewMode);
   const lastFramedGroupRef = useRef<THREE.Group | null>(null);
+  const lastFramedMaxDimRef = useRef<number>(0);
   const gridRef = useRef<THREE.GridHelper | null>(null);
   const contactDiscRef = useRef<THREE.Mesh | null>(null);
 
@@ -703,12 +704,17 @@ export function Viewport3D({
       holder.add(scaleWrap);
     }
 
-    // Auto-frame camera, clipping planes, and studio floor grid whenever a new model loads
-    if (lastFramedGroupRef.current !== sourceGroup) {
+    // Auto-frame camera, clipping planes, and studio floor grid whenever a new model loads or scales significantly
+    const maxDim = Math.max(targetSize.x, targetSize.y, targetSize.z, 40);
+    const scaleDelta =
+      lastFramedMaxDimRef.current > 0
+        ? Math.abs(maxDim - lastFramedMaxDimRef.current) / lastFramedMaxDimRef.current
+        : 1;
+    if (lastFramedGroupRef.current !== sourceGroup || scaleDelta > 0.15) {
       lastFramedGroupRef.current = sourceGroup;
+      lastFramedMaxDimRef.current = maxDim;
       const camera = cameraRef.current;
       const controls = controlsRef.current;
-      const maxDim = Math.max(targetSize.x, targetSize.y, targetSize.z, 40);
       if (camera && controls) {
         camera.near = Math.max(0.5, maxDim / 500);
         camera.far = Math.max(20000, maxDim * 25);

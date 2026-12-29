@@ -388,7 +388,7 @@ export default function App() {
       setSlicePlan(buildUniformSlicePlan(axisLen, effectiveThickness, lastSlicePolicy, lastSliceMinMm));
       setSelectedSliceId(null);
       setActiveStage('model');
-      setActiveTool(window.innerWidth >= 1024 ? 'prep' : null);
+      setActiveTool(window.innerWidth >= 1024 ? 'upload' : null);
     } catch (err) {
       if (uploadAbortRef.current !== controller) return;
       console.error('[Maqta Upload Error]', err);
@@ -533,6 +533,12 @@ export default function App() {
       setSlicePlan(buildUniformSlicePlan(nextAxisLen, globalThickness, lastSlicePolicy, lastSliceMinMm));
       return next;
     });
+  };
+
+  const handleResetTargetSize = () => {
+    setTargetSize(baseSizeMm);
+    const nextAxisLen = axis === 'X' ? baseSizeMm.x : axis === 'Y' ? baseSizeMm.y : baseSizeMm.z;
+    setSlicePlan(buildUniformSlicePlan(nextAxisLen, globalThickness, lastSlicePolicy, lastSliceMinMm));
   };
 
   const handleApplyPresetThickness = (val: number) => {
@@ -908,9 +914,11 @@ export default function App() {
               onRotateSlicingAxis={handleRotateSlicingAxis}
               axisComparison={axisComparison}
               targetSize={targetSize}
+              baseSizeMm={baseSizeMm}
               lockAspect={lockAspect}
               onToggleLockAspect={() => setLockAspect((v) => !v)}
               onChangeTargetDim={handleChangeTargetDim}
+              onResetTargetSize={handleResetTargetSize}
               nesting={nesting}
               sliceCount={slices.length}
               meshQuality={meshQuality}

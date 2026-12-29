@@ -73,9 +73,11 @@ export interface StudioRailDrawerProps {
   onRotateSlicingAxis: (ax: SliceAxis) => void;
   axisComparison: AxisAnalysis[];
   targetSize: Vec3;
+  baseSizeMm?: Vec3;
   lockAspect: boolean;
   onToggleLockAspect: () => void;
   onChangeTargetDim: (key: 'x' | 'y' | 'z', valMm: number) => void;
+  onResetTargetSize?: () => void;
   nesting: NestingResult;
   sliceCount: number;
   meshQuality: MeshQualityReport;
@@ -149,9 +151,11 @@ export function StudioRailDrawer({
   onRotateSlicingAxis,
   axisComparison,
   targetSize,
+  baseSizeMm,
   lockAspect,
   onToggleLockAspect,
   onChangeTargetDim,
+  onResetTargetSize,
   nesting,
   sliceCount,
   meshQuality,
@@ -194,6 +198,108 @@ export function StudioRailDrawer({
   const step = unit === 'cm' ? 1 : unit === 'in' ? 0.5 : 10;
 
   const isDrawerVisible = activeTool !== null && activeTool !== 'slices_table';
+  const isResizedFromBase =
+    baseSizeMm !== undefined &&
+    (Math.abs(targetSize.x - baseSizeMm.x) >= 1 ||
+      Math.abs(targetSize.y - baseSizeMm.y) >= 1 ||
+      Math.abs(targetSize.z - baseSizeMm.z) >= 1);
+
+  const renderDimensionsEditor = (idPrefix: string) => (
+    <section
+      className="space-y-2.5"
+      data-testid={`${idPrefix}-dimensions-editor`}
+      aria-label={t.dimensionsSection}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-xs font-bold text-[#141B24]">{t.dimensionsSection}</h3>
+        <div className="flex items-center gap-1.5">
+          {isResizedFromBase && onResetTargetSize && (
+            <button
+              type="button"
+              onClick={onResetTargetSize}
+              title={lang === 'ar' ? 'استعادة الأبعاد الأصلية' : 'Reset original size'}
+              className="text-[10px] font-semibold text-[#667587] hover:text-[#136355] underline cursor-pointer"
+            >
+              {lang === 'ar' ? 'الأصلي' : 'Reset'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onToggleLockAspect}
+            aria-pressed={lockAspect}
+            className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded border cursor-pointer ${
+              lockAspect
+                ? 'border-[#136355]/40 bg-[#E5F2EF] text-[#0E4D42]'
+                : 'border-[#D9E0E7] bg-white text-[#667587]'
+            }`}
+          >
+            {lockAspect ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+            <span>{t.lockAspect}</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1 bg-[#F3F5F7] p-0.5 rounded-md w-fit">
+          {(['mm', 'cm', 'in'] as Unit[]).map((u) => (
+            <button
+              key={u}
+              type="button"
+              onClick={() => onUnitChange(u)}
+              className={`px-2.5 py-0.5 text-[11px] font-semibold rounded cursor-pointer ${
+                unit === u
+                  ? 'bg-white text-[#136355] shadow-xs'
+                  : 'text-[#4B5868] hover:text-[#141B24]'
+              }`}
+            >
+              {u === 'mm' ? t.unitMm : u === 'cm' ? t.unitCm : t.unitIn}
+            </button>
+          ))}
+        </div>
+        {baseSizeMm && (
+          <span className="text-[10px] font-mono tabular-nums text-[#667587] dir-ltr">
+            {formatDim(baseSizeMm.x, unit)}×{formatDim(baseSizeMm.z, unit)}×
+            {formatDim(baseSizeMm.y, unit)} {unitLabel}
+          </span>
+        )}
+      </div>
+
+      <div className="grid grid-cols-3 gap-2">
+        {(
+          [
+            { key: 'x', label: t.totalWidth },
+            { key: 'z', label: t.totalDepth },
+            { key: 'y', label: t.totalHeight },
+          ] as const
+        ).map(({ key, label }) => (
+          <div key={key}>
+            <label
+              htmlFor={`${idPrefix}-dim-${key}`}
+              className="block text-[10px] text-[#667587] mb-1 truncate"
+            >
+              {label} ({unitLabel})
+            </label>
+            <input
+              id={`${idPrefix}-dim-${key}`}
+              type="number"
+              min={1}
+              step={step}
+              value={Number(
+                (targetSize[key] / unitFactor).toFixed(unit === 'mm' ? 0 : 1)
+              )}
+              onChange={(e) => {
+                const num = Number(e.target.value);
+                if (Number.isFinite(num) && num * unitFactor >= 10) {
+                  onChangeTargetDim(key, num * unitFactor);
+                }
+              }}
+              className="w-full px-2 py-1.5 text-xs font-mono tabular-nums border border-[#D9E0E7] rounded-md bg-white text-[#141B24] focus:outline-none focus:border-[#136355] dir-ltr"
+            />
+          </div>
+        ))}
+      </div>
+    </section>
+  );
 
   const handleRailClick = (toolId: StudioToolId) => {
     if (toolId === 'slices_table') {
@@ -475,6 +581,11 @@ export function StudioRailDrawer({
                   )}
                 </div>
 
+                {/* Imported Model Dimensions Editor right inside Upload 3D Model drawer */}
+                <div className="rounded-lg border border-[#D9E0E7] bg-white p-3.5">
+                  {renderDimensionsEditor('upload')}
+                </div>
+
                 {/* Quick next nudge inside upload panel */}
                 {availableTools.includes('prep') && (
                   <button
@@ -500,80 +611,7 @@ export function StudioRailDrawer({
             {activeTool === 'prep' && (
               <div className="space-y-5">
                 {/* Dimensions */}
-                <section className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-xs font-bold text-[#141B24]">{t.dimensionsSection}</h3>
-                    <button
-                      type="button"
-                      onClick={onToggleLockAspect}
-                      aria-pressed={lockAspect}
-                      className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded border cursor-pointer ${
-                        lockAspect
-                          ? 'border-[#136355]/40 bg-[#E5F2EF] text-[#0E4D42]'
-                          : 'border-[#D9E0E7] bg-white text-[#667587]'
-                      }`}
-                    >
-                      {lockAspect ? (
-                        <Lock className="w-3 h-3" />
-                      ) : (
-                        <Unlock className="w-3 h-3" />
-                      )}
-                      <span>{t.lockAspect}</span>
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-1 bg-[#F3F5F7] p-0.5 rounded-md w-fit">
-                    {(['mm', 'cm', 'in'] as Unit[]).map((u) => (
-                      <button
-                        key={u}
-                        type="button"
-                        onClick={() => onUnitChange(u)}
-                        className={`px-2.5 py-0.5 text-[11px] font-semibold rounded cursor-pointer ${
-                          unit === u
-                            ? 'bg-white text-[#136355] shadow-xs'
-                            : 'text-[#4B5868] hover:text-[#141B24]'
-                        }`}
-                      >
-                        {u === 'mm' ? t.unitMm : u === 'cm' ? t.unitCm : t.unitIn}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-2">
-                    {(
-                      [
-                        { key: 'x', label: t.totalWidth },
-                        { key: 'z', label: t.totalDepth },
-                        { key: 'y', label: t.totalHeight },
-                      ] as const
-                    ).map(({ key, label }) => (
-                      <div key={key}>
-                        <label
-                          htmlFor={`dim-${key}`}
-                          className="block text-[10px] text-[#667587] mb-1 truncate"
-                        >
-                          {label} ({unitLabel})
-                        </label>
-                        <input
-                          id={`dim-${key}`}
-                          type="number"
-                          min={5}
-                          step={step}
-                          value={Number(
-                            (targetSize[key] / unitFactor).toFixed(unit === 'cm' ? 1 : 0)
-                          )}
-                          onChange={(e) => {
-                            const num = Number(e.target.value);
-                            if (Number.isFinite(num) && num >= 2) {
-                              onChangeTargetDim(key, num * unitFactor);
-                            }
-                          }}
-                          className="w-full px-2 py-1.5 text-xs font-mono tabular-nums border border-[#D9E0E7] rounded-md bg-white text-[#141B24] focus:outline-none focus:border-[#136355] dir-ltr"
-                        />
-                      </div>
-                    ))}
-                  </div>
-                </section>
+                {renderDimensionsEditor('prep')}
 
                 <hr className="border-[#E8EDF2]" />
 
